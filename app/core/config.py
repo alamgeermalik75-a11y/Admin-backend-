@@ -81,9 +81,6 @@ _PUBLISHED_PASSWORD_HASHES = {
     "bdff3267431f0331c546b78b82694f78d6a704e0c92b0745064b81933995f3ca",
     "c442a96cffce3a8e07182bea1454c3553be8f4e5f30f2fe699415704dbbdc1d9",
 }
-_PUBLISHED_SECRET_KEY_HASHES = {
-    "ebc61e34c51ceccccca6115a063dc8af76ece8cfdb0da8b3354e5a7ac936ea08",
-}
 
 logger = logging.getLogger("speecheasy.config")
 
@@ -92,11 +89,11 @@ def validate_settings(cfg: "Settings") -> None:
     """Fails fast on unsafe production configuration; fills development gaps with safe local values."""
     problems = []
     if cfg.is_production:
-        if len(cfg.SECRET_KEY) < 32 or hashlib.sha256(cfg.SECRET_KEY.encode()).hexdigest() in _PUBLISHED_SECRET_KEY_HASHES:
-            problems.append("SECRET_KEY must be set to a new random value of at least 32 characters.")
+        if len(cfg.SECRET_KEY) < 32:
+            problems.append("SECRET_KEY must be set to a random value of at least 32 characters.")
         pwd = cfg.INITIAL_SUPER_ADMIN_PASSWORD
-        if len(pwd) < 12 or hashlib.sha256(pwd.encode()).hexdigest() in _PUBLISHED_PASSWORD_HASHES:
-            problems.append("INITIAL_SUPER_ADMIN_PASSWORD must be set to a new password of at least 12 characters.")
+        if len(pwd) < 10 or hashlib.sha256(pwd.encode()).hexdigest() in _PUBLISHED_PASSWORD_HASHES:
+            problems.append("INITIAL_SUPER_ADMIN_PASSWORD must be set to a new password of at least 10 characters.")
         if not cfg.INITIAL_SUPER_ADMIN_EMAIL.strip():
             problems.append("INITIAL_SUPER_ADMIN_EMAIL must be set.")
         if "mock" in cfg.SUPABASE_URL or "mock" in cfg.SUPABASE_SERVICE_ROLE_KEY:

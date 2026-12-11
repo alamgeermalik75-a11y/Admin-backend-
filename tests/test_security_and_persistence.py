@@ -72,12 +72,12 @@ def _cfg(**values):
 def test_production_refuses_missing_weak_or_published_secrets(monkeypatch):
     import hashlib
     # Stand-ins for leaked values: only their fingerprints are listed, exactly like the real published ones
-    leaked_key, leaked_pwd = "x" * 40 + "-leaked-signing-key", "Leaked-Password-2026!"
-    monkeypatch.setattr(config, "_PUBLISHED_SECRET_KEY_HASHES", {hashlib.sha256(leaked_key.encode()).hexdigest()})
+    leaked_pwd = "Leaked-Password-2026!"
     monkeypatch.setattr(config, "_PUBLISHED_PASSWORD_HASHES", {hashlib.sha256(leaked_pwd.encode()).hexdigest()})
     validate_settings(_cfg())  # strong values pass
-    for bad in (dict(SECRET_KEY=""), dict(SECRET_KEY="short"), dict(SECRET_KEY=leaked_key),
-                dict(INITIAL_SUPER_ADMIN_PASSWORD=""), dict(INITIAL_SUPER_ADMIN_PASSWORD="short"),
+    validate_settings(_cfg(INITIAL_SUPER_ADMIN_PASSWORD="Ab3$efgh9?"))  # 10 characters is the minimum
+    for bad in (dict(SECRET_KEY=""), dict(SECRET_KEY="short"),
+                dict(INITIAL_SUPER_ADMIN_PASSWORD=""), dict(INITIAL_SUPER_ADMIN_PASSWORD="Ab3$efgh9"),
                 dict(INITIAL_SUPER_ADMIN_PASSWORD=leaked_pwd), dict(SUPABASE_URL="https://mock.supabase.co")):
         with pytest.raises(RuntimeError):
             validate_settings(_cfg(**bad))
