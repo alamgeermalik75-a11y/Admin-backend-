@@ -1,5 +1,7 @@
 import smtplib
+import socket
 import logging
+import threading
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from email.utils import formataddr
@@ -17,6 +19,34 @@ class EmailService:
     3. Password Reset Notifications
     """
 
+    def __init__(self):
+        self._local = threading.local()
+
+    @property
+    def last_error(self) -> str:
+        """Why the last send on this thread failed (no secrets), or "" if it succeeded."""
+        return getattr(self._local, "error", "")
+
+    @staticmethod
+    def _describe_failure(ex: Exception) -> str:
+        """Turns an SMTP/network exception into a short, secret-free explanation for the admin."""
+        host = f"{settings.SMTP_HOST}:{settings.SMTP_PORT}"
+        if isinstance(ex, smtplib.SMTPAuthenticationError):
+            return f"the email server rejected the sign-in (SMTP {ex.smtp_code}). Check SMTP_USER and SMTP_PASSWORD (a Gmail App Password)."
+        if isinstance(ex, smtplib.SMTPRecipientsRefused):
+            codes = ", ".join(f"SMTP {code}" for code, _ in ex.recipients.values())
+            return f"the email server refused the recipient address ({codes})."
+        if isinstance(ex, smtplib.SMTPSenderRefused):
+            return f"the email server refused the sender address (SMTP {ex.smtp_code}). Check SMTP_FROM_EMAIL."
+        if isinstance(ex, smtplib.SMTPResponseException):
+            return f"the email server returned an error (SMTP {ex.smtp_code})."
+        if isinstance(ex, smtplib.SMTPException):  # SMTPException is an OSError subclass: check it first
+            return f"the email server ended the session ({type(ex).__name__})."
+        if isinstance(ex, (socket.timeout, TimeoutError, ConnectionError, OSError)):
+            return (f"the email server {host} could not be reached ({type(ex).__name__}). "
+                    "Hosts such as Render's free plan block outbound SMTP ports 25, 465 and 587.")
+        return f"sending failed ({type(ex).__name__})."
+
     def _get_cleaned_password(self) -> str:
         return (settings.SMTP_PASSWORD or "").replace(" ", "").strip()
 
@@ -26,6 +56,7 @@ class EmailService:
         from_email = (settings.SMTP_FROM_EMAIL or user or "portal@speakeasy.internal").strip()
         from_name = settings.SMTP_FROM_NAME or "SpeechEasy Admin Portal"
 
+        self._local.error = ""
         # If user is configured, attempt real SMTP transmission
         if user and pwd:
             try:
@@ -44,17 +75,26 @@ class EmailService:
                     if settings.SMTP_USE_TLS:
                         server.starttls()
                     server.login(user, pwd)
-                    server.sendmail(from_email, [to_email], msg.as_string())
+                    refused = server.sendmail(from_email, [to_email], msg.as_string())
+                if refused:
+                    raise smtplib.SMTPRecipientsRefused(refused)
 
-                logger.info(f"[EMAIL DELIVERED] Successfully sent '{subject}' to '{to_email}' via {settings.SMTP_HOST}")
+                # The SMTP server accepted the message for delivery; inbox delivery itself is not confirmed by SMTP.
+                logger.info(f"[EMAIL ACCEPTED] SMTP server {settings.SMTP_HOST} accepted '{subject}' for '{to_email}'")
                 return True
             except Exception as ex:
-                logger.error(f"[EMAIL SEND ERROR] Failed to send '{subject}' to '{to_email}': {ex}", exc_info=True)
+                self._local.error = self._describe_failure(ex)
+                logger.error(f"[EMAIL SEND ERROR] '{subject}' to '{to_email}' via {settings.SMTP_HOST}:{settings.SMTP_PORT}: "
+                             f"{type(ex).__name__}: {self._local.error}")
                 return False
-        else:
-            # Simulated dispatch if SMTP_USER is pending configuration
-            logger.info(f"[EMAIL SIMULATION] SMTP_USER not set. Simulated '{subject}' to '{to_email}'.")
-            return True
+        if settings.is_production:
+            # Production must never report an email as sent when nothing was sent.
+            self._local.error = "email sending is not configured on the server (SMTP_USER / SMTP_PASSWORD are not set)."
+            logger.error(f"[EMAIL SEND ERROR] '{subject}' to '{to_email}': {self._local.error}")
+            return False
+        # Development only: simulated dispatch while SMTP is not configured
+        logger.info(f"[EMAIL SIMULATION] SMTP_USER not set. Simulated '{subject}' to '{to_email}'.")
+        return True
 
     def send_invitation_email(self, to_email: str, full_name: str, invite_url: str, role: str) -> bool:
         role_label = "Super Administrator" if role == "super_admin" else "Clinical Administrator"

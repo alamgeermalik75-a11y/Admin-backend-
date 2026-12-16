@@ -1,3 +1,6 @@
+import logging
+import threading
+import time
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -41,6 +44,27 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+_request_log = logging.getLogger("speecheasy.requests")
+SLOW_REQUEST_MS = 1000
+
+
+@app.middleware("http")
+async def log_slow_or_failed_requests(request: Request, call_next):
+    """Diagnostics only: logs requests that fail or take longer than SLOW_REQUEST_MS (path only, no query or headers)."""
+    started = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        _request_log.exception(f"{request.method} {request.url.path} failed after {1000 * (time.perf_counter() - started):.0f} ms")
+        raise
+    elapsed = 1000 * (time.perf_counter() - started)
+    if response.status_code >= 500:
+        _request_log.error(f"{request.method} {request.url.path} -> {response.status_code} in {elapsed:.0f} ms")
+    elif elapsed >= SLOW_REQUEST_MS:
+        _request_log.warning(f"Slow request: {request.method} {request.url.path} -> {response.status_code} in {elapsed:.0f} ms")
+    return response
+
+
 # Mount API V1
 app.include_router(api_router, prefix=settings.API_V1_STR)
 
@@ -52,6 +76,16 @@ async def on_startup():
     await sync_all_from_supabase()
     # Keep user/therapist data current with changes made from the User and Therapist apps
     app.state.live_sync_task = asyncio.create_task(live_sync_loop())
+    # Start the Firestore content listener in the background so the first exercise-content request is fast
+    threading.Thread(target=_warm_alphabet_content, name="firestore-warmup", daemon=True).start()
+
+
+def _warm_alphabet_content():
+    from app.services.firebase_alphabet_service import firebase_alphabet_service
+    try:
+        firebase_alphabet_service.list_all()
+    except Exception as ex:
+        logging.getLogger("speecheasy.firebase_alphabets").warning(f"Exercise content warm-up skipped: {ex}")
 
 @app.on_event("shutdown")
 async def on_shutdown():

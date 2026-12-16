@@ -1,4 +1,6 @@
 import logging
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -18,6 +20,13 @@ SUPABASE_TABLE = "alphabet_content"
 class FirebaseAlphabetService:
     def __init__(self):
         self._db = None
+        # Live mirror of the Firestore collection, kept current by a Firestore listener (pushes every change),
+        # so listing does not re-download all documents on each request. Falls back to a direct read when the
+        # listener is not running or has not delivered its first snapshot yet.
+        self._mirror: Optional[Dict[str, Dict[str, Any]]] = None
+        self._watch = None
+        self._watch_lock = threading.Lock()
+        self._http = httpx.Client(timeout=10.0)  # reused connection to Supabase (no new TLS handshake per call)
 
     def _get_firestore(self):
         if self._db is not None:
@@ -32,6 +41,27 @@ class FirebaseAlphabetService:
             firebase_admin.initialize_app(cred)
         self._db = firestore.client()
         return self._db
+
+    def _on_snapshot(self, docs, changes, read_time) -> None:
+        self._mirror = {d.id: (d.to_dict() or {}) for d in docs if d.exists}
+
+    def _documents(self) -> List[tuple]:
+        fs = self._get_firestore()
+        with self._watch_lock:
+            if self._watch is None or not self._watch.is_active:
+                self._mirror = None
+                try:
+                    self._watch = fs.collection(COLLECTION_NAME).on_snapshot(self._on_snapshot)
+                except Exception as ex:
+                    self._watch = None
+                    logger.warning(f"Firestore listener could not start; reading directly: {ex}")
+            mirror = self._mirror if self._watch is not None and self._watch.is_active else None
+        if mirror is not None:
+            return list(mirror.items())
+        started = time.perf_counter()
+        docs = [(d.id, d.to_dict() or {}) for d in fs.collection(COLLECTION_NAME).stream() if d.exists]
+        logger.info(f"Read {len(docs)} Firestore documents directly in {1000 * (time.perf_counter() - started):.0f} ms")
+        return docs
 
     def _supa_headers(self) -> Dict[str, str]:
         return {
@@ -128,7 +158,7 @@ class FirebaseAlphabetService:
                 "sync_status": "synced",
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
-            resp = httpx.post(url, headers=self._supa_headers(), json=row, timeout=10.0)
+            resp = self._http.post(url, headers=self._supa_headers(), json=row)
             if resp.status_code in (200, 201):
                 return None
             return f"Supabase HTTP {resp.status_code}: {resp.text[:160]}"
@@ -138,22 +168,22 @@ class FirebaseAlphabetService:
     def _get_supabase_synced_ids(self) -> set:
         try:
             url = f"{settings.SUPABASE_URL.rstrip('/')}/rest/v1/{SUPABASE_TABLE}?select=doc_id"
-            resp = httpx.get(url, headers=self._supa_headers(), timeout=8.0)
+            resp = self._http.get(url, headers=self._supa_headers(), timeout=8.0)
             if resp.status_code == 200:
                 return {str(r["doc_id"]) for r in resp.json() if r.get("doc_id")}
-        except Exception:
-            pass
+            logger.warning(f"Supabase {SUPABASE_TABLE} read failed: HTTP {resp.status_code}")
+        except Exception as ex:
+            logger.warning(f"Supabase {SUPABASE_TABLE} read failed: {type(ex).__name__}: {ex}")
         return set()
 
     def list_all(self) -> List[Dict[str, Any]]:
-        fs = self._get_firestore()
+        docs = self._documents()
         synced_ids = self._get_supabase_synced_ids()
         items = []
-        for doc in fs.collection(COLLECTION_NAME).stream():
-            if doc.exists:
-                norm = self._normalize_doc(doc.id, doc.to_dict() or {})
-                norm["supabase_synced"] = doc.id in synced_ids
-                items.append(norm)
+        for doc_id, raw in docs:
+            norm = self._normalize_doc(doc_id, raw)
+            norm["supabase_synced"] = doc_id in synced_ids
+            items.append(norm)
         items.sort(key=lambda x: x["doc_id"])
         return items
 
@@ -183,6 +213,8 @@ class FirebaseAlphabetService:
             fs = self._get_firestore()
             fs.collection(COLLECTION_NAME).document(doc_id).set(clean_doc)
             firebase_saved = True
+            if self._mirror is not None:  # the listener also delivers it; this makes the next list current at once
+                self._mirror = {**self._mirror, doc_id: clean_doc}
         except Exception as e:
             firebase_error = str(e)
 

@@ -44,3 +44,12 @@ class UpstreamDatabaseException(HTTPException):
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=detail
         )
+
+
+class EmailDeliveryException(HTTPException):
+    """The email provider did not accept the message for sending."""
+    def __init__(self, detail: str = "The email could not be sent. Please try again."):
+        super().__init__(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=detail
+        )

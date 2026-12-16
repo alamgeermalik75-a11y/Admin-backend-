@@ -7,7 +7,7 @@ import asyncio
 import logging
 from app.repositories.admin_repository import admin_repo
 from app.repositories.invitation_repository import invitation_repo
-from app.core.exceptions import NotFoundException, ForbiddenException, BadRequestException, ConflictException, UpstreamDatabaseException
+from app.core.exceptions import NotFoundException, ForbiddenException, BadRequestException, ConflictException, UpstreamDatabaseException, EmailDeliveryException
 from app.services.audit_service import audit_service
 from app.services.email_service import email_service
 from app.schemas.admin import AdminUserUpdateRequest, AdminInvitationCreateRequest
@@ -154,12 +154,22 @@ class AdminService:
 
         # Dispatch invitation email
         invite_url = f"{settings.FRONTEND_URL.rstrip('/')}/admin/signup?token={raw_token}"
-        email_service.send_invitation_email(
+        sent = email_service.send_invitation_email(
             to_email=email_clean,
             full_name=request.full_name,
             invite_url=invite_url,
             role=assigned_role
         )
+        if not sent:
+            # Nobody received the link: cancel the invitation (the existing revoke) so it can simply be sent again.
+            reason = email_service.last_error or "the email server did not accept the message."
+            try:
+                invitation_repo.update_invitation(invite_id, {"status": "revoked", "revoked_at": datetime.now(timezone.utc)})
+                outcome = "The invitation was cancelled, so you can send it again once this is fixed."
+            except Exception as ex:
+                logger.error(f"Invitation {invite_id}: email failed and the invitation could not be cancelled: {ex}")
+                outcome = "The invitation is still listed as pending: revoke it before sending it again."
+            raise EmailDeliveryException(f"The invitation email to {email_clean} could not be sent: {reason} {outcome}")
 
         audit_service.log(
             admin=current_admin,
@@ -203,12 +213,16 @@ class AdminService:
         # (saved to Supabase by invitation_repo.update_invitation)
 
         invite_url = f"{settings.FRONTEND_URL.rstrip('/')}/admin/signup?token={raw_token}"
-        email_service.send_invitation_email(
+        sent = email_service.send_invitation_email(
             to_email=invite["email"],
             full_name=invite.get("full_name") or invite["email"].split("@")[0],
             invite_url=invite_url,
             role=invite["role"]
         )
+        if not sent:
+            reason = email_service.last_error or "the email server did not accept the message."
+            raise EmailDeliveryException(
+                f"The invitation email to {invite['email']} could not be sent: {reason} The invitation is still pending; try resending it once this is fixed.")
 
         audit_service.log(
             admin=current_admin,
