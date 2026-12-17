@@ -4,7 +4,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any
 from app.repositories.audit_log_repository import audit_log_repo
-from app.db.supabase_client import supabase
+from app.db.supabase_client import supabase, background_writes
 
 logger = logging.getLogger("speecheasy.audit")
 
@@ -22,9 +22,12 @@ def _fire_and_forget(coro):
         loop = asyncio.get_running_loop()
         loop.create_task(coro)
     except RuntimeError:
+        # Called from an admin request (thread pool, no running loop): persist in the background, in order,
+        # instead of making the request wait for Supabase. The entry is already in memory and has its final id.
         try:
-            asyncio.run(coro)
+            background_writes.submit(coro)
         except Exception as e:
+            coro.close()
             logger.warning(f"Error running background task: {e}")
 
 class AuditService:
@@ -63,7 +66,10 @@ class AuditService:
             log_id=log_id
         )
 
-        # Sync to Supabase admin_activity_logs table
+        # Sync to Supabase admin_activity_logs table. The insert function is taken now, not when the
+        # background write runs, so the write always goes where it would have gone when the action happened.
+        insert = supabase.insert
+
         async def _persist_to_supabase():
             try:
                 supa_payload = {
@@ -78,11 +84,11 @@ class AuditService:
                     "after_data": (details or {}).get("after") if isinstance(details, dict) else (details if isinstance(details, dict) else None),
                     "created_at": entry["created_at"].isoformat()
                 }
-                res = await supabase.insert("admin_activity_logs", supa_payload)
+                res = await insert("admin_activity_logs", supa_payload)
                 if res is None and admin_uuid is not None:
                     # Fallback if admin_uuid is a local seed ID not in public.admins (FK constraint)
                     supa_payload["admin_id"] = None
-                    await supabase.insert("admin_activity_logs", supa_payload)
+                    await insert("admin_activity_logs", supa_payload)
             except Exception as e:
                 logger.warning(f"Failed to persist admin activity log to Supabase: {e}")
 

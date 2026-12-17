@@ -73,6 +73,8 @@ async def on_startup():
     import asyncio
     from app.db.sync import sync_all_from_supabase
     from app.db.live_sync import live_sync_loop
+    from app.db.supabase_client import register_current_loop
+    register_current_loop()  # Supabase calls on the server loop (startup load, live sync) reuse their connections
     await sync_all_from_supabase()
     # Keep user/therapist data current with changes made from the User and Therapist apps
     app.state.live_sync_task = asyncio.create_task(live_sync_loop())

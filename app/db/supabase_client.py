@@ -1,6 +1,89 @@
+import asyncio
+import contextlib
+import logging
+import threading
+import weakref
 import httpx
 from typing import Dict, List, Any, Optional
 from app.core.config import settings
+
+logger = logging.getLogger("speecheasy.supabase")
+
+# Keep connections to Supabase open between calls: a new HTTPS connection costs a TLS handshake
+# (about half a second per call), which made every Supabase read/write noticeably slower.
+_KEEPALIVE = httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=30.0)
+
+# Event loops that live as long as the process (the server loop and the background write loop).
+# One AsyncClient is kept per such loop; an AsyncClient can only be used on the loop that created it.
+_long_lived_clients: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = weakref.WeakKeyDictionary()
+_clients_lock = threading.Lock()
+
+
+def register_current_loop() -> None:
+    """Marks the running event loop as long-lived, so Supabase calls made on it reuse their connections."""
+    loop = asyncio.get_running_loop()
+    with _clients_lock:
+        if loop not in _long_lived_clients:
+            _long_lived_clients[loop] = httpx.AsyncClient(limits=_KEEPALIVE)
+
+
+@contextlib.asynccontextmanager
+async def _async_client(timeout: float):
+    """The running loop's shared client if it is long-lived; otherwise a short-lived client, as before."""
+    with _clients_lock:
+        shared = _long_lived_clients.get(asyncio.get_running_loop())
+    if shared is not None and not shared.is_closed:
+        yield shared
+    else:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            yield client
+
+
+class _BackgroundWrites:
+    """Runs best-effort Supabase writes on one background thread, in the order they were submitted,
+    so an admin request does not wait for a write whose result it does not use."""
+
+    def __init__(self):
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._order: Optional[asyncio.Lock] = None
+        self._lock = threading.Lock()
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is None:
+                loop = asyncio.new_event_loop()
+                ready = threading.Event()
+
+                def _run():
+                    asyncio.set_event_loop(loop)
+                    loop.call_soon(ready.set)
+                    loop.run_forever()
+
+                threading.Thread(target=_run, name="supabase-background-writes", daemon=True).start()
+                ready.wait()
+                asyncio.run_coroutine_threadsafe(self._setup(), loop).result()
+                self._loop = loop
+            return self._loop
+
+    async def _setup(self) -> None:
+        register_current_loop()
+        self._order = asyncio.Lock()  # asyncio.Lock wakes waiters first-in, first-out
+
+    async def _in_order(self, coro):
+        async with self._order:
+            return await coro
+
+    def submit(self, coro) -> None:
+        future = asyncio.run_coroutine_threadsafe(self._in_order(coro), self._ensure_loop())
+
+        def _report(f):
+            if not f.cancelled() and f.exception() is not None:
+                logger.warning(f"Background Supabase write failed: {f.exception()}")
+
+        future.add_done_callback(_report)
+
+
+background_writes = _BackgroundWrites()
 
 class SupabaseClient:
     """
@@ -21,7 +104,7 @@ class SupabaseClient:
         if params:
             query_params.update(params)
         
-        async with httpx.AsyncClient() as client:
+        async with _async_client(10.0) as client:
             try:
                 resp = await client.get(f"{self.base_url}/{table}", headers=self.headers, params=query_params, timeout=10.0)
                 if resp.status_code == 200:
@@ -32,7 +115,7 @@ class SupabaseClient:
 
     async def get_by_id(self, table: str, id_field: str, id_value: str) -> Optional[Dict[str, Any]]:
         params = {id_field: f"eq.{id_value}", "select": "*"}
-        async with httpx.AsyncClient() as client:
+        async with _async_client(10.0) as client:
             try:
                 resp = await client.get(f"{self.base_url}/{table}", headers=self.headers, params=params, timeout=10.0)
                 if resp.status_code == 200:
@@ -43,7 +126,7 @@ class SupabaseClient:
                 return None
 
     async def insert(self, table: str, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        async with httpx.AsyncClient() as client:
+        async with _async_client(10.0) as client:
             try:
                 resp = await client.post(f"{self.base_url}/{table}", headers=self.headers, json=data, timeout=10.0)
                 if resp.status_code in (200, 201):
@@ -55,7 +138,7 @@ class SupabaseClient:
 
     async def update(self, table: str, id_field: str, id_value: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         params = {id_field: f"eq.{id_value}"}
-        async with httpx.AsyncClient() as client:
+        async with _async_client(10.0) as client:
             try:
                 resp = await client.patch(f"{self.base_url}/{table}", headers=self.headers, params=params, json=updates, timeout=10.0)
                 if resp.status_code == 200:
@@ -67,7 +150,7 @@ class SupabaseClient:
 
     async def delete(self, table: str, id_field: str, id_value: str) -> bool:
         params = {id_field: f"eq.{id_value}"}
-        async with httpx.AsyncClient() as client:
+        async with _async_client(10.0) as client:
             try:
                 resp = await client.delete(f"{self.base_url}/{table}", headers=self.headers, params=params, timeout=10.0)
                 return resp.status_code in (200, 204)
@@ -90,6 +173,16 @@ class SupabaseStrictClient:
 
     def __init__(self):
         self.base_url = f"{settings.SUPABASE_URL.rstrip('/')}/rest/v1"
+        self._client: Optional[httpx.Client] = None
+        self._client_lock = threading.Lock()
+
+    def _sync_client(self) -> httpx.Client:
+        """One connection pool shared by all admin requests (httpx.Client is safe to use from several threads)."""
+        if self._client is None:
+            with self._client_lock:
+                if self._client is None:
+                    self._client = httpx.Client(timeout=15.0, limits=_KEEPALIVE)
+        return self._client
 
     def _headers(self, prefer: Optional[str] = "return=representation") -> Dict[str, str]:
         headers = {
@@ -113,13 +206,14 @@ class SupabaseStrictClient:
     async def fetch_all(self, table: str, select: str = "*") -> List[Dict[str, Any]]:
         rows: List[Dict[str, Any]] = []
         offset = 0
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        async with _async_client(20.0) as client:
             while True:
                 try:
                     resp = await client.get(
                         f"{self.base_url}/{table}",
                         headers={**self._headers(None), "Range-Unit": "items", "Range": f"{offset}-{offset + self.PAGE_SIZE - 1}"},
                         params={"select": select},
+                        timeout=20.0,
                     )
                 except httpx.HTTPError as e:
                     raise SupabaseError(f"Supabase read of '{table}' failed: {e}") from e
@@ -130,9 +224,9 @@ class SupabaseStrictClient:
                 offset += self.PAGE_SIZE
 
     async def insert_async(self, table: str, data: Dict[str, Any]) -> List[Dict[str, Any]]:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with _async_client(15.0) as client:
             try:
-                resp = await client.post(f"{self.base_url}/{table}", headers=self._headers(), json=data)
+                resp = await client.post(f"{self.base_url}/{table}", headers=self._headers(), json=data, timeout=15.0)
             except httpx.HTTPError as e:
                 raise SupabaseError(f"Supabase insert into '{table}' failed: {e}") from e
             return self._check(resp, f"insert into '{table}'")
@@ -141,8 +235,7 @@ class SupabaseStrictClient:
     def _request(self, method: str, table: str, params: Optional[Dict[str, str]] = None,
                  json: Optional[Dict[str, Any]] = None, action: str = "") -> List[Dict[str, Any]]:
         try:
-            with httpx.Client(timeout=15.0) as client:
-                resp = client.request(method, f"{self.base_url}/{table}", headers=self._headers(), params=params, json=json)
+            resp = self._sync_client().request(method, f"{self.base_url}/{table}", headers=self._headers(), params=params, json=json)
         except httpx.HTTPError as e:
             raise SupabaseError(f"Supabase {action or method} on '{table}' failed: {e}") from e
         return self._check(resp, f"{action or method} on '{table}'")

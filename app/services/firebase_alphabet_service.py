@@ -15,6 +15,9 @@ logger = logging.getLogger("speecheasy.firebase_alphabets")
 
 COLLECTION_NAME = "alphabets"
 SUPABASE_TABLE = "alphabet_content"
+# How long the list of documents already copied to Supabase is reused when listing content.
+# Saves done here update it immediately; it only lags for changes made to Supabase directly.
+SYNCED_IDS_TTL_SECONDS = 30.0
 
 
 class FirebaseAlphabetService:
@@ -27,6 +30,8 @@ class FirebaseAlphabetService:
         self._watch = None
         self._watch_lock = threading.Lock()
         self._http = httpx.Client(timeout=10.0)  # reused connection to Supabase (no new TLS handshake per call)
+        self._synced_cache: Optional[tuple] = None  # (monotonic time read, set of doc ids)
+        self._synced_lock = threading.Lock()
 
     def _get_firestore(self):
         if self._db is not None:
@@ -160,6 +165,9 @@ class FirebaseAlphabetService:
             }
             resp = self._http.post(url, headers=self._supa_headers(), json=row)
             if resp.status_code in (200, 201):
+                with self._synced_lock:
+                    if self._synced_cache is not None:
+                        self._synced_cache = (self._synced_cache[0], self._synced_cache[1] | {doc_id})
                 return None
             return f"Supabase HTTP {resp.status_code}: {resp.text[:160]}"
         except Exception as e:
@@ -170,15 +178,26 @@ class FirebaseAlphabetService:
             url = f"{settings.SUPABASE_URL.rstrip('/')}/rest/v1/{SUPABASE_TABLE}?select=doc_id"
             resp = self._http.get(url, headers=self._supa_headers(), timeout=8.0)
             if resp.status_code == 200:
-                return {str(r["doc_id"]) for r in resp.json() if r.get("doc_id")}
+                ids = {str(r["doc_id"]) for r in resp.json() if r.get("doc_id")}
+                with self._synced_lock:
+                    self._synced_cache = (time.monotonic(), ids)
+                return ids
             logger.warning(f"Supabase {SUPABASE_TABLE} read failed: HTTP {resp.status_code}")
         except Exception as ex:
             logger.warning(f"Supabase {SUPABASE_TABLE} read failed: {type(ex).__name__}: {ex}")
         return set()
 
+    def _recent_synced_ids(self) -> set:
+        """Synced ids read within the last SYNCED_IDS_TTL_SECONDS, otherwise a fresh read (failed reads are not reused)."""
+        with self._synced_lock:
+            cached = self._synced_cache
+        if cached is not None and time.monotonic() - cached[0] < SYNCED_IDS_TTL_SECONDS:
+            return cached[1]
+        return self._get_supabase_synced_ids()
+
     def list_all(self) -> List[Dict[str, Any]]:
         docs = self._documents()
-        synced_ids = self._get_supabase_synced_ids()
+        synced_ids = self._recent_synced_ids()
         items = []
         for doc_id, raw in docs:
             norm = self._normalize_doc(doc_id, raw)
