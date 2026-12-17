@@ -46,6 +46,11 @@ class OtpRepository:
             self._otps[email.lower()] = record
             return record
 
+    def restore(self, record: Dict[str, Any]) -> None:
+        """Puts back a previous pending record (used when sending its replacement code failed)."""
+        with self._lock:
+            self._otps[record["email"].lower()] = record
+
     def get_by_email(self, email: str) -> Optional[Dict[str, Any]]:
         with self._lock:
             return self._otps.get(email.lower())

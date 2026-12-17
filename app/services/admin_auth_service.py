@@ -9,7 +9,7 @@ from app.repositories.admin_repository import admin_repo
 from app.repositories.invitation_repository import invitation_repo
 from app.repositories.otp_repository import otp_repo
 from app.core.security import verify_password, get_password_hash, create_access_token, generate_secure_token
-from app.core.exceptions import UnauthorizedException, BadRequestException, NotFoundException, ConflictException, ForbiddenException, UpstreamDatabaseException
+from app.core.exceptions import UnauthorizedException, BadRequestException, NotFoundException, ConflictException, ForbiddenException, UpstreamDatabaseException, EmailDeliveryException
 from app.core.config import settings
 from app.db.supabase_client import supabase_strict, SupabaseError
 from app.services.audit_service import audit_service
@@ -251,12 +251,17 @@ class AdminAuthService:
             expiry_minutes=10
         )
 
-        # 7. Dispatch OTP via Email Service
-        email_service.send_signup_otp_email(
+        # 7. Dispatch OTP via Email Service. Only report success when the email server accepted the message.
+        sent = email_service.send_signup_otp_email(
             to_email=clean_email,
             full_name=full_name,
             otp_code=otp_code
         )
+        if not sent:
+            reason = email_service.last_error or "the email server did not accept the message."
+            otp_repo.invalidate_for_email(clean_email)  # nothing was sent, so the next request is not held by the cooldown
+            raise EmailDeliveryException(
+                f"The verification code could not be sent to {clean_email}: {reason} Please try again in a moment.")
 
         audit_service.log(
             admin={"email": clean_email, "role": invite["role"]},
@@ -413,11 +418,16 @@ class AdminAuthService:
             expiry_minutes=10
         )
 
-        email_service.send_signup_otp_email(
+        sent = email_service.send_signup_otp_email(
             to_email=clean_email,
             full_name=existing_otp["pending_full_name"],
             otp_code=otp_code
         )
+        if not sent:
+            reason = email_service.last_error or "the email server did not accept the message."
+            otp_repo.restore(existing_otp)  # the previous code (if it arrived) keeps working
+            raise EmailDeliveryException(
+                f"A new verification code could not be sent to {clean_email}: {reason} Please try again in a moment.")
 
         audit_service.log(
             admin={"email": clean_email, "role": invite["role"]},

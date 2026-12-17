@@ -103,3 +103,51 @@ def test_invitations_read_back_from_supabase_are_listed(client: TestClient, supe
         assert row["status"] == "pending" and row["full_name"] == "" and row["invited_by_admin_id"] == ""
     finally:
         db.invitations.pop(invite_id, None)
+
+
+# ---- Signup verification code (after opening the invitation link) ----
+def _invite_and_get_token(client, invite, headers, monkeypatch):
+    bodies = []
+
+    def capture(to_email, subject, html_body, plain_text):
+        bodies.append((subject, plain_text))
+        return True
+    monkeypatch.setattr(email_service, "_send_smtp_email", capture)
+    assert client.post("/api/v1/admin/invitations", json=invite, headers=headers).status_code == 201
+    import re
+    return re.search(r"token=([A-Za-z0-9_\-]+)", bodies[-1][1]).group(1), bodies
+
+
+def _signup(invite, token):
+    return {"token": token, "email": invite["email"], "full_name": invite["full_name"], "password": "Secure#Pass123"}
+
+
+def test_signup_code_is_emailed(client: TestClient, invite, super_admin_headers, fake_supabase, monkeypatch):
+    token, bodies = _invite_and_get_token(client, invite, super_admin_headers, monkeypatch)
+    resp = client.post("/api/v1/admin/auth/signup/request-otp", json=_signup(invite, token))
+    assert resp.status_code == 200 and resp.json()["success"] is True
+    assert bodies[-1][0].startswith("Your SpeechEasy Verification Code")
+
+
+def test_signup_code_failure_is_reported_and_can_be_retried_at_once(client: TestClient, invite, super_admin_headers, fake_supabase, monkeypatch):
+    token, bodies = _invite_and_get_token(client, invite, super_admin_headers, monkeypatch)
+    _fail_sending(monkeypatch)
+    resp = client.post("/api/v1/admin/auth/signup/request-otp", json=_signup(invite, token))
+    assert resp.status_code == 502
+    assert "could not be sent" in resp.json()["detail"] and "could not be reached" in resp.json()["detail"]
+    # Nothing was sent, so there is no 60-second wait before trying again
+    monkeypatch.setattr(email_service, "_send_smtp_email", lambda *a, **k: True)
+    assert client.post("/api/v1/admin/auth/signup/request-otp", json=_signup(invite, token)).status_code == 200
+
+
+def test_signup_resend_failure_keeps_the_previous_code(client: TestClient, invite, super_admin_headers, fake_supabase, monkeypatch):
+    from datetime import timedelta
+    from app.repositories.otp_repository import otp_repo
+    token, _ = _invite_and_get_token(client, invite, super_admin_headers, monkeypatch)
+    first = client.post("/api/v1/admin/auth/signup/request-otp", json=_signup(invite, token)).json()["debug_otp"]
+    otp_repo.get_by_email(invite["email"])["last_sent_at"] -= timedelta(seconds=61)  # past the resend cooldown
+    _fail_sending(monkeypatch)
+    resp = client.post("/api/v1/admin/auth/signup/resend-otp", json={"token": token, "email": invite["email"]})
+    assert resp.status_code == 502 and "could not be sent" in resp.json()["detail"]
+    verify = client.post("/api/v1/admin/auth/signup/verify-otp", json={"token": token, "email": invite["email"], "otp": first})
+    assert verify.status_code == 200
